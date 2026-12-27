@@ -1,0 +1,128 @@
+name: Publish RailOptimizer v1.0.1
+
+on:
+  push:
+    branches: ["release/v1.0.1-publish"]
+    paths: [".github/workflows/publish-v1.0.1.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: railoptimizer-release-v1.0.1
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout tested source
+        uses: actions/checkout@v4
+        with:
+          ref: 8a65e7b6554dc11fb549c84050a823578308548d
+          persist-credentials: false
+      - name: Set up Rust
+        shell: pwsh
+        run: rustup toolchain install 1.101.0 --profile minimal
+      - name: Test and build Windows x64
+        shell: pwsh
+        run: |
+          cargo +1.101.0 test --locked --workspace --all-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +1.101.0 build --locked --release -p railopt-tui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Import verified railway timetable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'output_gtfs.zip'
+          $tag = 'gtfs-20261226-081537'
+          $digest = 'c615fb3df8d14db8d41892bab8642fefd3a2abad05d5c2126949d41a407cbedf'
+          Invoke-WebRequest -Uri "https://github.com/wensimehrp/chinese-railway-gtfs/releases/download/$tag/output_gtfs.zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $digest) { throw 'GTFS SHA-256 mismatch' }
+          $bundle = "dist/RailOptimizer"
+          New-Item -ItemType Directory -Force $bundle | Out-Null
+          Copy-Item target/release/railoptimizer.exe "$bundle/RailOptimizer.exe"
+          $env:RAILOPT_TIMETABLE = (Join-Path (Get-Location).Path "$bundle/timetable-v1.json")
+          & "./$bundle/RailOptimizer.exe" --import-gtfs $zip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RAILOPT_RELEASE_TAG = $tag
+          $env:RAILOPT_ASSET_DIGEST = $digest
+          @'
+          import json, os
+          p = os.environ["RAILOPT_TIMETABLE"]
+          with open(p, encoding="utf-8") as f:
+              data = json.load(f)
+          assert data["version"] == "20261226"
+          data["release_tag"] = os.environ["RAILOPT_RELEASE_TAG"]
+          data["asset_digest"] = os.environ["RAILOPT_ASSET_DIGEST"]
+          with open(p, "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "./$bundle/RailOptimizer.exe" --timetable-info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "./$bundle/RailOptimizer.exe" search --demo --sort cheapest --limit 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item LICENSE,THIRD_PARTY_NOTICES.md "$bundle/"
+          Copy-Item docs/windows-tui.md "$bundle/使用说明.md"
+          @'
+          GTFS data: wensimehrp (Jeremy Gao), Chinese Railway GTFS
+          Release: https://github.com/wensimehrp/chinese-railway-gtfs/releases/tag/gtfs-20261226-081537
+          License: CC BY 4.0 — https://creativecommons.org/licenses/by/4.0/
+          Original archive SHA-256: c615fb3df8d14db8d41892bab8642fefd3a2abad05d5c2126949d41a407cbedf
+          The bundled file is a converted timetable, not a guarantee of complete schedule coverage or ticket availability.
+          Source: https://github.com/RoyyyHuang/RailOptimizer/tree/8a65e7b6554dc11fb549c84050a823578308548d
+          '@ | Set-Content -Encoding utf8 "$bundle/GTFS-Attribution.txt"
+          $asset = 'RailOptimizer-v1.0.1-Windows-x64.zip'
+          Compress-Archive -Path $bundle -DestinationPath "dist/$asset" -CompressionLevel Optimal
+          $hash = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $asset" | Set-Content -Encoding ascii "dist/$asset.sha256"
+      - name: Store portable package and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: RailOptimizer-v1.0.1-win64
+          path: |
+            dist/RailOptimizer-v1.0.1-Windows-x64.zip
+            dist/RailOptimizer-v1.0.1-Windows-x64.zip.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: RailOptimizer-v1.0.1-win64
+          path: dist
+      - name: Verify and publish exact release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c RailOptimizer-v1.0.1-Windows-x64.zip.sha256
+          cat > release-notes.md <<'NOTES'
+          ## v1.0.1 — 调图兼容性修复
+
+          - F7 按完整发布标签及 SHA-256 判断时刻表更新，修复同日更新遗漏。
+          - 保留本地搜索与多目标优化，新增有限预算单程区间发现，补齐本地时刻表缺失的线路。
+          - 保留跨日列车身份、实际乘车日期和未核实票价/库存状态；不盲目沿用失效停站。
+          - 新增 G900 跨午夜、缺失中间区间、G388 临时取消停站以及待核实车次等回归测试。
+          - Windows x64 便携包包含 2026-12-26 GTFS，数据开行日范围 2026-12-11 至 2027-03-17。解压整个压缩包后双击 RailOptimizer.exe。
+
+          **验证：** GitHub Windows runner 运行全项目测试、正式编译、真实 GTFS 导入及离线 CLI 演示。云端 Linux 实测 12306 G900 跨午夜补查、次日上海虹桥至南京南核验通过。
+
+          有限请求不保证全网最优。实际车次、票价与余票以 12306 为准；Windows 可执行文件未签名。
+          NOTES
+          gh release create v1.0.1 \
+            RailOptimizer-v1.0.1-Windows-x64.zip \
+            RailOptimizer-v1.0.1-Windows-x64.zip.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
+            --target 8a65e7b6554dc11fb549c84050a823578308548d \
+            --title "RailOptimizer v1.0.1" \
+            --notes-file release-notes.md
