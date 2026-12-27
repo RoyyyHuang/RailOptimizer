@@ -279,6 +279,55 @@ pub struct Sample {
     pub(crate) positions: BTreeMap<Instance, (u16, u16)>,
 }
 
+impl Sample {
+    /// Check a local schedule against independently sampled endpoint times and
+    /// stop ordinals (when provided). An extra/omitted stop invalidates the old
+    /// pattern; lack of a row does not prove cancellation.
+    pub fn agrees_with_schedule(&self, schedule: &Trip) -> bool {
+        let Some(observed) = self
+            .snapshot
+            .trips
+            .iter()
+            .find(|t| t.trip_id == schedule.trip_id && t.service_date == schedule.service_date)
+        else {
+            return true;
+        };
+        let [board, alight] = observed.stops.as_slice() else {
+            return false;
+        };
+        let mut starts = schedule
+            .stops
+            .iter()
+            .filter(|s| s.station_id == board.station_id && s.dep_abs == board.dep_abs);
+        let mut ends = schedule
+            .stops
+            .iter()
+            .filter(|s| s.station_id == alight.station_id && s.arr_abs == alight.arr_abs);
+        let (Some(a), Some(b)) = (starts.next(), ends.next()) else {
+            return false;
+        };
+        if starts.next().is_some() || ends.next().is_some() || a.seq >= b.seq {
+            return false;
+        }
+        self.positions
+            .get(&(schedule.trip_id.clone(), schedule.service_date))
+            .is_none_or(|&(x, y)| y.checked_sub(x).map(usize::from) == Some(b.seq - a.seq))
+    }
+
+    /// Build a sample from already observed two-stop slices (e.g. an offline
+    /// captured fixture). Positions are optional; never invent them.
+    pub fn from_observed(
+        snapshot: Snapshot,
+        positions: BTreeMap<(String, NaiveDate), (u16, u16)>,
+    ) -> Self {
+        Self {
+            snapshot,
+            diagnostics: Diagnostics::default(),
+            positions,
+        }
+    }
+}
+
 enum Candidate<'a> {
     Unique(&'a str, ObservedTrip<'a>),
     Ambiguous,

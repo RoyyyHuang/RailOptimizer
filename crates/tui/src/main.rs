@@ -44,7 +44,7 @@ fn timetable_command(result: Result<Timetable, String>) -> std::process::ExitCod
         Ok(table) => {
             println!(
                 "GTFS {} · {} 站 · {} 个车次模板 · 跳过 {} 个无效模板 · {} 至 {}\n{}",
-                table.version,
+                table.display_version(),
                 table.stations.len(),
                 table.train_count(),
                 table.skipped,

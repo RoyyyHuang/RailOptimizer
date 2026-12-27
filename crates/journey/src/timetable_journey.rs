@@ -1,5 +1,6 @@
 use crate::{
     Answer,
+    discovery::{Group, Probe, group, probes},
     timetable::{Goal, Ride, shortlist, vector},
 };
 use chrono::{NaiveDate, Utc};
@@ -22,6 +23,8 @@ const MAX_PENDING: usize = 24;
 #[derive(Serialize)]
 pub struct TimetableReport {
     pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
     pub first_day: NaiveDate,
     pub last_day: NaiveDate,
     pub groups: usize,
@@ -29,19 +32,140 @@ pub struct TimetableReport {
     pub failure: Option<String>,
 }
 
-type Group = (NaiveDate, String, String);
+trait LiveSource {
+    fn requests_sent(&self) -> usize;
+    fn recent_sample(&self, group: &Group) -> Option<Sample>;
+    fn direct_sample(
+        &self,
+        group: &Group,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<Sample, LiveError>;
+}
+impl LiveSource for Railway {
+    fn requests_sent(&self) -> usize {
+        Railway::requests_sent(self)
+    }
+    fn recent_sample(&self, g: &Group) -> Option<Sample> {
+        Railway::recent_sample(self, g.0, &g.1, &g.2)
+    }
+    fn direct_sample(
+        &self,
+        g: &Group,
+        deadline: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<Sample, LiveError> {
+        Railway::direct_sample(self, g.0, &g.1, &g.2, deadline, cancel)
+    }
+}
 
-fn group(window: &Window, ride: Ride) -> Group {
-    let trip = &window.trips[ride.trip];
-    let stop = &trip.stops[ride.board];
-    let date = chrono::DateTime::from_timestamp((stop.dep_abs + 480) * 60, 0)
-        .unwrap()
-        .date_naive();
-    (
-        date,
-        stop.station_id.clone(),
-        trip.stops[ride.alight].station_id.clone(),
-    )
+fn live_failure(err: &LiveError, cancel: &AtomicBool) -> Termination {
+    match err {
+        LiveError::Interrupted if cancel.load(Ordering::Relaxed) => Termination::Cancelled,
+        LiveError::Interrupted => Termination::Timeout,
+        _ => Termination::SourceUnavailable,
+    }
+}
+
+/// Explore a bounded list of independently dated OD queries. Probe the missing
+/// link first; only buy network time for the supporting legs when a scheduled
+/// bridge in the requested time window actually exists. The final solver
+/// receives the same samples as normal shortlisted routes.
+struct DiscoveryRun<'a> {
+    source: &'a dyn LiveSource,
+    q: &'a Query,
+    budget: usize,
+    deadline: Instant,
+    cancel: &'a AtomicBool,
+    interactive: bool,
+    first_day: NaiveDate,
+    last_day: NaiveDate,
+}
+fn discover(
+    run: DiscoveryRun<'_>,
+    jobs: &[Probe],
+    groups: &mut BTreeMap<Group, Sample>,
+    hits: &mut usize,
+) -> Result<(), LiveError> {
+    let DiscoveryRun {
+        source,
+        q,
+        budget,
+        deadline,
+        cancel,
+        interactive,
+        first_day,
+        last_day,
+    } = run;
+    let valid = |g: &Group| (first_day..=last_day).contains(&g.0);
+    fn get(
+        source: &dyn LiveSource,
+        groups: &mut BTreeMap<Group, Sample>,
+        g: &Group,
+        deadline: Instant,
+        cancel: &AtomicBool,
+        interactive: bool,
+        hits: &mut usize,
+    ) -> Result<(), LiveError> {
+        if groups.contains_key(g) {
+            return Ok(());
+        }
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err(LiveError::Interrupted);
+        }
+        let sample = if interactive {
+            if let Some(sample) = source.recent_sample(g) {
+                *hits += 1;
+                sample
+            } else {
+                source.direct_sample(g, deadline, cancel)?
+            }
+        } else {
+            source.direct_sample(g, deadline, cancel)?
+        };
+        groups.insert(g.clone(), sample);
+        Ok(())
+    }
+    for job in jobs {
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err(LiveError::Interrupted);
+        }
+        if !valid(&job.bridge) || job.support.iter().any(|g| !valid(g)) {
+            continue;
+        }
+        let needed = std::iter::once(&job.bridge)
+            .chain(&job.support)
+            .filter(|g| !groups.contains_key(*g))
+            .collect::<BTreeSet<_>>()
+            .len();
+        if groups.len() + needed > budget {
+            continue;
+        }
+        get(
+            source,
+            groups,
+            &job.bridge,
+            deadline,
+            cancel,
+            interactive,
+            hits,
+        )?;
+        let feasible = groups[&job.bridge].snapshot.trips.iter().any(|t| {
+            !t.cancelled
+                && (q.train_kinds.is_empty() || q.train_kinds.contains(&t.kind))
+                && t.stops.first().is_some_and(|s| s.dep_abs >= job.earliest)
+                && t.stops.last().is_some_and(|s| s.arr_abs <= job.latest)
+        });
+        if feasible {
+            for g in &job.support {
+                get(source, groups, g, deadline, cancel, interactive, hits)?;
+            }
+        }
+        if groups.len() >= budget {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn quotes(window: &Window, ride: Ride, sample: &Sample) -> Vec<Offer> {
@@ -248,7 +372,7 @@ pub fn search_timetable_with_preview(
 ) -> Result<Answer, String> {
     run(
         table,
-        railway,
+        railway.map(|r| r as &dyn LiveSource),
         q,
         via,
         goal,
@@ -269,7 +393,7 @@ pub fn search_timetable_with_updates(
 ) -> Result<Answer, String> {
     run(
         table,
-        railway,
+        railway.map(|r| r as &dyn LiveSource),
         q,
         via,
         goal,
@@ -285,7 +409,7 @@ enum Delivery<'a> {
 
 fn run(
     table: &Timetable,
-    railway: Option<&Railway>,
+    railway: Option<&dyn LiveSource>,
     q: &Query,
     via: &[String],
     goal: Goal,
@@ -334,6 +458,7 @@ fn run(
             acquisition: None,
             timetable: Some(TimetableReport {
                 version: table.version.clone(),
+                release_tag: table.release_tag.clone(),
                 first_day: table.first_day,
                 last_day: table.last_day,
                 groups: 0,
@@ -374,7 +499,7 @@ fn run(
         }
     }
     let network_started = Instant::now();
-    let sent = railway.map_or(0, Railway::requests_sent);
+    let sent = railway.map_or(0, |r| r.requests_sent());
     let deadline = network_started + Duration::from_secs(18);
     let mut groups = BTreeMap::<Group, Sample>::new();
     let mut hits = 0;
@@ -389,18 +514,48 @@ fn run(
         local_count,
         network_started,
     };
+    let mut termination = Termination::SnapshotIncomplete;
+    let mut failure = None;
+    let budget = q.budget_requests.min(MAX_GROUPS);
+    let first_bookable = crate::china_today();
+    let last_bookable = crate::last_bookable_day();
+    if let Some(source) = railway {
+        let reserved = if plans.is_empty() {
+            budget
+        } else {
+            let first_groups = plans[0]
+                .iter()
+                .map(|&r| group(&window, r))
+                .collect::<BTreeSet<_>>()
+                .len();
+            (budget / 2).min(5).min(budget.saturating_sub(first_groups))
+        };
+        if reserved > 0 && !cancel.load(Ordering::Relaxed) {
+            let jobs = probes(&window, q, via, &plans, cancel);
+            if let Err(err) = discover(
+                DiscoveryRun {
+                    source,
+                    q,
+                    budget: reserved,
+                    deadline,
+                    cancel,
+                    interactive: matches!(delivery, Delivery::Interactive(_)),
+                    first_day: first_bookable,
+                    last_day: last_bookable,
+                },
+                &jobs,
+                &mut groups,
+                &mut hits,
+            ) {
+                termination = live_failure(&err, cancel);
+                failure = Some(err.to_string());
+            }
+        }
+    }
     let mut seen = plans.iter().cloned().collect::<BTreeSet<_>>();
     let mut queue = VecDeque::from(plans);
     let mut checked: Vec<(Vec<Ride>, bool)> = Vec::new();
     let mut selected_trips = BTreeSet::new();
-    let mut failure = None;
-    let mut termination = if local_count == 0 {
-        Termination::Complete
-    } else {
-        Termination::SnapshotIncomplete
-    };
-    let budget = q.budget_requests.min(MAX_GROUPS);
-    let last_bookable = crate::last_bookable_day();
     while let Some(plan) = queue.pop_front() {
         if cancel.load(Ordering::Relaxed) {
             termination = Termination::Cancelled;
@@ -412,7 +567,10 @@ fn run(
                 .map(|&ride| group(&window, ride))
                 .filter(|g| !groups.contains_key(g))
                 .collect::<BTreeSet<_>>();
-            if new_groups.iter().any(|g| g.0 > last_bookable) {
+            if new_groups
+                .iter()
+                .any(|g| g.0 > last_bookable || g.0 < first_bookable)
+            {
                 // Keep the timetable candidate pending and spend the live budget
                 // on plans whose boarding dates can all be verified.
                 checked.push((plan, false));
@@ -431,7 +589,7 @@ fn run(
                         continue;
                     }
                     if matches!(delivery, Delivery::Interactive(_))
-                        && let Some(sample) = railway.recent_sample(g.0, &g.1, &g.2)
+                        && let Some(sample) = railway.recent_sample(&g)
                     {
                         hits += 1;
                         groups.insert(g, sample);
@@ -467,18 +625,12 @@ fn run(
                         }
                         published = complete_groups;
                     }
-                    match railway.direct_sample(g.0, &g.1, &g.2, deadline, cancel) {
+                    match railway.direct_sample(&g, deadline, cancel) {
                         Ok(sample) => {
                             groups.insert(g, sample);
                         }
                         Err(err) => {
-                            termination = match err {
-                                LiveError::Interrupted if cancel.load(Ordering::Relaxed) => {
-                                    Termination::Cancelled
-                                }
-                                LiveError::Interrupted => Termination::Timeout,
-                                _ => Termination::SourceUnavailable,
-                            };
+                            termination = live_failure(&err, cancel);
                             failure = Some(err.to_string());
                             break;
                         }
@@ -557,6 +709,11 @@ fn run(
         let resolved = within_budget && q.preferences.max_downgrade_minutes.is_none();
         checked.push((plan, impossible || known_over_budget || resolved));
     }
+    if cancel.load(Ordering::Relaxed) {
+        termination = Termination::Cancelled;
+    } else if railway.is_some() && failure.is_none() && budget > 0 && groups.len() >= budget {
+        termination = Termination::RequestBudget;
+    }
     let requests = railway.map_or(0, |r| r.requests_sent().saturating_sub(sent));
     if railway.is_none() {
         failure = Some("仅本地时刻表，待核验余票和票价".into());
@@ -581,6 +738,7 @@ impl SearchView<'_> {
     fn report(&self, groups: usize, requests: usize, failure: Option<String>) -> TimetableReport {
         TimetableReport {
             version: self.table.version.clone(),
+            release_tag: self.table.release_tag.clone(),
             first_day: self.table.first_day,
             last_day: self.table.last_day,
             groups,
@@ -604,7 +762,28 @@ impl SearchView<'_> {
             .into_iter()
             .chain(via.iter().map(String::as_str));
         let (mut snapshot, _) = assemble_observed(groups.values().cloned(), required);
-        add_timetable_stops(&mut snapshot, window, selected_trips);
+        // Only restore an unobserved timetable template when its ordered endpoints
+        // agree with every sampled interval. A waypoint is not certified merely
+        // because it appeared in an old GTFS file.
+        let safe_templates: BTreeSet<_> = selected_trips
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let train = &window.trips[index];
+                groups
+                    .values()
+                    .all(|sample| sample.agrees_with_schedule(train))
+                    && via.iter().all(|stop| {
+                        !train.stops.iter().any(|s| &s.station_id == stop)
+                            || snapshot.trips.iter().any(|t| {
+                                t.trip_id == train.trip_id
+                                    && t.service_date == train.service_date
+                                    && t.stops.iter().any(|s| &s.station_id == stop)
+                            })
+                    })
+            })
+            .collect();
+        add_timetable_stops(&mut snapshot, window, &safe_templates);
         let mut codes: BTreeSet<_> = snapshot.stations.iter().map(|s| s.id.clone()).collect();
         for station in &mut snapshot.stations {
             if station.name == station.id && table.stations.contains_key(&station.id) {
@@ -624,15 +803,22 @@ impl SearchView<'_> {
             snapshot.source.clone_from(&table.source);
         }
         let mut answer = crate::solve(snapshot, q, via, None, self.cancel)?;
-        // The observed graph may join segments from different shortlisted paths.
-        // Keep its verified routes, and use timetable-only rows for unresolved plans.
+        // A newly observed train can have a missing price or uncertain stock.
+        // Keep its live pending route even when it was never in the GTFS shortlist.
         let verified: BTreeSet<_> = answer.result.itineraries.iter().map(fingerprint).collect();
-        let pending = pending
-            .map(|p| candidate(table, window, q, p))
-            .filter(|i| !verified.contains(&fingerprint(i)))
-            .take(MAX_PENDING)
-            .collect::<Vec<_>>();
-        answer.result.pending = pending;
+        let mut unresolved = std::mem::take(&mut answer.result.pending);
+        unresolved.retain(|i| !verified.contains(&fingerprint(i)));
+        unresolved.truncate(MAX_PENDING);
+        for itinerary in pending.map(|p| candidate(table, window, q, p)) {
+            if unresolved.len() >= MAX_PENDING {
+                break;
+            }
+            let id = fingerprint(&itinerary);
+            if !verified.contains(&id) && !unresolved.iter().any(|i| fingerprint(i) == id) {
+                unresolved.push(itinerary);
+            }
+        }
+        answer.result.pending = unresolved;
         answer.result.termination = if answer.result.termination == Termination::Timeout
             && termination != Termination::Cancelled
         {
@@ -812,5 +998,421 @@ mod tests {
             assert_eq!(route.legs[1].transfer_buffer, Some(8));
             assert_eq!(route.legs[2].transfer_buffer, Some(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use chrono::Days;
+    use railopt_core::{Station, Stop};
+    use std::sync::Mutex;
+
+    struct Mock {
+        response: BTreeMap<Group, Sample>,
+        called: Mutex<Vec<Group>>,
+    }
+    impl LiveSource for Mock {
+        fn requests_sent(&self) -> usize {
+            self.called.lock().unwrap().len()
+        }
+        fn recent_sample(&self, _: &Group) -> Option<Sample> {
+            None
+        }
+        fn direct_sample(
+            &self,
+            g: &Group,
+            _: Instant,
+            _: &AtomicBool,
+        ) -> Result<Sample, LiveError> {
+            self.called.lock().unwrap().push(g.clone());
+            Ok(self
+                .response
+                .get(g)
+                .cloned()
+                .unwrap_or_else(|| cap(g, None)))
+        }
+    }
+
+    fn at(day: NaiveDate, minute: i64) -> i64 {
+        day.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() / 60 - 480 + minute
+    }
+    fn station(code: &str) -> Station {
+        Station {
+            id: code.into(),
+            code: code.into(),
+            name: code.into(),
+            city: code.into(),
+            city_id: code.into(),
+        }
+    }
+    type TrainRow<'a> = (&'a str, &'a str, &'a [(&'a str, u16, u16)]);
+    type CapturedRow<'a> = (&'a str, &'a str, NaiveDate, i64, i64, (u16, u16));
+    fn table(day: NaiveDate, stations: &[&str], rows: &[TrainRow<'_>]) -> Timetable {
+        let st: BTreeMap<_, _> = stations.iter().map(|&n| (n, n)).collect();
+        let trains: Vec<_> = rows
+            .iter()
+            .map(|&(id, no, stops)| {
+                let events: Vec<_> = stops
+                    .iter()
+                    .map(|&(code, a, d)| serde_json::json!([code, a, d, true, true]))
+                    .collect();
+                serde_json::json!({"id":id,"number":no,"service":"all","stops":events})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "version":"20261226","publisher":"fixture","source":"fixture",
+            "first_day":day,"last_day":day+Days::new(2),"skipped":0,"stations":st,
+            "runs":{"all":[day,day+Days::new(1),day+Days::new(2)]},"trips":trains
+        }))
+        .unwrap()
+    }
+    fn cap(g: &Group, scheduled: Option<CapturedRow<'_>>) -> Sample {
+        let now = Utc::now().timestamp();
+        let mut snapshot = Snapshot {
+            version: "fixture".into(),
+            source: "fixture".into(),
+            simulated: false,
+            observed_at: now,
+            stations: vec![station(&g.1), station(&g.2)],
+            trips: vec![],
+            offers: vec![],
+            transfers: vec![],
+        };
+        let mut positions = BTreeMap::new();
+        if let Some((id, no, origin, dep, arr, ord)) = scheduled {
+            let stops = [(&g.1, dep), (&g.2, arr)]
+                .into_iter()
+                .enumerate()
+                .map(|(seq, (code, t))| Stop {
+                    station_id: code.clone(),
+                    seq,
+                    arr_abs: t,
+                    dep_abs: t,
+                })
+                .collect();
+            snapshot.trips.push(Trip {
+                trip_id: id.into(),
+                service_date: origin,
+                train_no: no.into(),
+                kind: no[..1].into(),
+                seats: vec!["second".into()],
+                cancelled: false,
+                stops,
+            });
+            snapshot.offers.push(Offer {
+                key: OfferKey {
+                    trip_id: id.into(),
+                    service_date: origin,
+                    board_seq: 0,
+                    alight_seq: 1,
+                    seat_class: "second".into(),
+                },
+                stock: Stock::AtLeast(1),
+                price_fen: Some(10000),
+                observed_at: now,
+                expires_at: now + 90,
+                source: "fixture".into(),
+            });
+            positions.insert((id.into(), origin), ord);
+        }
+        Sample::from_observed(snapshot, positions)
+    }
+    fn query(
+        day: NaiveDate,
+        from: &str,
+        to: &str,
+        start: i64,
+        end: i64,
+        arrive: i64,
+        transfers: u8,
+    ) -> Query {
+        Query {
+            from: from.into(),
+            to: to.into(),
+            depart_from: at(day, start),
+            depart_to: at(day, end),
+            arrive_from: at(day, start),
+            arrive_to: at(day, arrive),
+            max_transfers: transfers,
+            budget_requests: 12,
+            ..Query::default()
+        }
+    }
+    fn mock(entries: Vec<(Group, Sample)>) -> Mock {
+        Mock {
+            response: entries.into_iter().collect(),
+            called: Mutex::default(),
+        }
+    }
+    fn search(t: &Timetable, m: &Mock, q: &Query, via: &[String]) -> Answer {
+        run(
+            t,
+            Some(m),
+            q,
+            via,
+            Goal::Fastest,
+            &AtomicBool::new(false),
+            Delivery::Once(None),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn absent_nanjing_extension_discovered_as_one_overnight_train() {
+        let day = crate::china_today();
+        let t = table(
+            day,
+            &["XJA", "AOH", "NKH"],
+            &[(
+                "6x0000G90010",
+                "G900",
+                &[("XJA", 1200, 1200), ("AOH", 1858, 1858)],
+            )],
+        );
+        let g = (day, "XJA".into(), "NKH".into());
+        let m = mock(vec![(
+            g.clone(),
+            cap(
+                &g,
+                Some((
+                    "6x0000G90010",
+                    "G900",
+                    day,
+                    at(day, 1200),
+                    at(day, 1932),
+                    (1, 9),
+                )),
+            ),
+        )]);
+        let q = query(day, "XJA", "NKH", 1195, 1205, 1980, 0);
+        let answer = search(&t, &m, &q, &[]);
+        let route = &answer.result.itineraries[0];
+        assert_eq!(route.legs.len(), 1);
+        assert_eq!(route.legs[0].key.service_date, day);
+        assert_eq!(route.legs[0].key.trip_id, "6x0000G90010");
+        assert_eq!(route.objectives[0], 732);
+        assert_eq!(route.objectives[2], 0);
+        assert_eq!(m.called.lock().unwrap().as_slice(), &[g]);
+        let next = day + Days::new(1);
+        let b = (next, "AOH".into(), "NKH".into());
+        let m = mock(vec![(
+            b.clone(),
+            cap(
+                &b,
+                Some((
+                    "6x0000G90010",
+                    "G900",
+                    day,
+                    at(day, 1862),
+                    at(day, 1932),
+                    (7, 9),
+                )),
+            ),
+        )]);
+        let answer = search(&t, &m, &query(next, "AOH", "NKH", 421, 423, 510, 0), &[]);
+        assert_eq!(answer.result.itineraries[0].legs[0].key.service_date, day);
+        assert_eq!(answer.result.itineraries[0].objectives[0], 70);
+        assert_eq!(m.called.lock().unwrap().as_slice(), &[b]);
+    }
+
+    #[test]
+    fn newly_observed_route_with_unknown_fare_is_retained_as_pending() {
+        let day = crate::china_today();
+        let t = table(
+            day,
+            &["XJA", "AOH", "NKH"],
+            &[(
+                "6x0000G90010",
+                "G900",
+                &[("XJA", 1200, 1200), ("AOH", 1858, 1858)],
+            )],
+        );
+        let group = (day, "XJA".into(), "NKH".into());
+        let mut sample = cap(
+            &group,
+            Some((
+                "6x0000G90010",
+                "G900",
+                day,
+                at(day, 1200),
+                at(day, 1932),
+                (1, 9),
+            )),
+        );
+        sample.snapshot.offers[0].price_fen = None;
+        let m = mock(vec![(group, sample)]);
+        let answer = search(&t, &m, &query(day, "XJA", "NKH", 1195, 1205, 1980, 0), &[]);
+        assert!(answer.result.itineraries.is_empty());
+        assert_eq!(answer.result.pending[0].legs[0].train_no, "G900");
+        assert_eq!(answer.result.pending[0].total_price_fen, None);
+    }
+
+    #[test]
+    fn missing_middle_edge_is_probed_without_a_complete_local_candidate() {
+        let day = crate::china_today();
+        for last_dep in [1055u16, 1053] {
+            let t = table(
+                day,
+                &["IOQ", "IZQ", "NFZ", "FBZ"],
+                &[
+                    ("first", "T6363", &[("IOQ", 816, 816), ("IZQ", 847, 847)]),
+                    (
+                        "last",
+                        "K8353",
+                        &[("NFZ", last_dep, last_dep), ("FBZ", 1106, 1106)],
+                    ),
+                ],
+            );
+            let a = (day, "IOQ".into(), "IZQ".into());
+            let b = (day, "IZQ".into(), "NFZ".into());
+            let c = (day, "NFZ".into(), "FBZ".into());
+            let m = mock(vec![
+                (
+                    a.clone(),
+                    cap(
+                        &a,
+                        Some(("first", "T6362", day, at(day, 816), at(day, 847), (2, 4))),
+                    ),
+                ),
+                (
+                    b.clone(),
+                    cap(
+                        &b,
+                        Some(("middle", "K596", day, at(day, 874), at(day, 1039), (1, 8))),
+                    ),
+                ),
+                (
+                    c.clone(),
+                    cap(
+                        &c,
+                        Some((
+                            "last",
+                            "K8353",
+                            day,
+                            at(day, i64::from(last_dep)),
+                            at(day, 1106),
+                            (1, 2),
+                        )),
+                    ),
+                ),
+            ]);
+            let q = query(day, "IOQ", "FBZ", 800, 900, 1200, 2);
+            let w = t.for_query(&q).unwrap();
+            assert!(shortlist(&w, &q, &[], Goal::Fastest, &AtomicBool::new(false)).is_empty());
+            let answer = search(&t, &m, &q, &[]);
+            assert!(m.called.lock().unwrap().contains(&b));
+            if last_dep == 1055 {
+                let route = answer.result.itineraries.first().unwrap();
+                assert_eq!(
+                    route
+                        .legs
+                        .iter()
+                        .map(|l| l.train_no.as_str())
+                        .collect::<Vec<_>>(),
+                    ["T6362", "K596", "K8353"]
+                );
+                assert_eq!(route.legs[1].transfer_buffer, Some(12));
+                assert_eq!(route.legs[2].transfer_buffer, Some(1));
+            } else {
+                assert!(answer.result.itineraries.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn existing_direct_candidate_does_not_hide_a_faster_missing_bridge() {
+        let day = crate::china_today();
+        let t = table(
+            day,
+            &["IOQ", "IZQ", "NFZ", "FBZ"],
+            &[
+                ("first", "T6363", &[("IOQ", 816, 816), ("IZQ", 847, 847)]),
+                ("last", "K8353", &[("NFZ", 1055, 1055), ("FBZ", 1106, 1106)]),
+                ("slow", "K1", &[("IOQ", 816, 816), ("FBZ", 1199, 1199)]),
+            ],
+        );
+        let d = (day, "IOQ".into(), "FBZ".into());
+        let a = (day, "IOQ".into(), "IZQ".into());
+        let b = (day, "IZQ".into(), "NFZ".into());
+        let c = (day, "NFZ".into(), "FBZ".into());
+        let m = mock(vec![
+            (
+                d.clone(),
+                cap(
+                    &d,
+                    Some(("slow", "K1", day, at(day, 816), at(day, 1199), (1, 2))),
+                ),
+            ),
+            (
+                a.clone(),
+                cap(
+                    &a,
+                    Some(("first", "T6362", day, at(day, 816), at(day, 847), (2, 4))),
+                ),
+            ),
+            (
+                b.clone(),
+                cap(
+                    &b,
+                    Some(("middle", "K596", day, at(day, 874), at(day, 1039), (1, 8))),
+                ),
+            ),
+            (
+                c.clone(),
+                cap(
+                    &c,
+                    Some(("last", "K8353", day, at(day, 1055), at(day, 1106), (1, 2))),
+                ),
+            ),
+        ]);
+        let q = query(day, "IOQ", "FBZ", 800, 900, 1200, 2);
+        let answer = search(&t, &m, &q, &[]);
+        assert!(
+            answer
+                .result
+                .itineraries
+                .iter()
+                .any(|r| r.legs.len() == 3 && r.objectives[0] == 290)
+        );
+        assert!(m.called.lock().unwrap().len() <= MAX_GROUPS);
+        let mut q = q;
+        q.budget_requests = 1;
+        let m = mock(vec![]);
+        let answer = search(&t, &m, &q, &[]);
+        assert!(m.called.lock().unwrap().len() <= 1);
+        assert!(!answer.result.coverage.pareto_certified);
+    }
+
+    #[test]
+    fn old_humen_stop_is_not_certified_by_through_ticket() {
+        let day = crate::china_today();
+        let t = table(
+            day,
+            &["XJA", "HMQ", "WHN"],
+            &[(
+                "G388",
+                "G388",
+                &[("XJA", 446, 446), ("HMQ", 488, 490), ("WHN", 728, 728)],
+            )],
+        );
+        let direct = (day, "XJA".into(), "WHN".into());
+        let m = mock(vec![(
+            direct.clone(),
+            cap(
+                &direct,
+                Some(("G388", "G388", day, at(day, 446), at(day, 728), (1, 2))),
+            ),
+        )]);
+        let q = query(day, "XJA", "WHN", 430, 470, 800, 1);
+        assert_eq!(search(&t, &m, &q, &[]).result.itineraries[0].legs.len(), 1);
+        assert!(
+            search(&t, &m, &q, &["HMQ".into()])
+                .result
+                .itineraries
+                .is_empty()
+        );
+        let q = query(day, "XJA", "HMQ", 430, 470, 600, 0);
+        assert!(search(&t, &m, &q, &[]).result.itineraries.is_empty());
     }
 }

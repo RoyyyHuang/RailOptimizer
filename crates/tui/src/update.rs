@@ -86,6 +86,7 @@ fn client() -> Result<Client, &'static str> {
 }
 
 struct Release {
+    tag: String,
     version: String,
     url: String,
     size: u64,
@@ -114,6 +115,7 @@ fn release(data: &Value) -> Option<Release> {
         return None;
     }
     Some(Release {
+        tag: tag.into(),
         version: version.into(),
         url: format!("{RELEASES}/{tag}/output_gtfs.zip"),
         size,
@@ -137,16 +139,38 @@ pub fn start(local: Arc<OnceLock<Timetable>>, install: bool) -> Job {
             let _ = local.set(table);
         }
         let current = local.get().map_or("", |t| t.version.as_str());
+        let tag = local.get().and_then(|t| t.release_tag.as_deref());
+        let digest = local.get().and_then(|t| t.asset_digest.as_deref());
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| "更新服务不可用")?
-            .block_on(run(current, install, &cache_path(), &tx))
+            .block_on(run(current, tag, digest, install, &cache_path(), &tx))
     });
     Job { handle, progress }
 }
 
-async fn run(current: &str, install: bool, path: &Path, tx: &Sender<String>) -> Outcome {
+fn newer(latest: &Release, current: &str, tag: Option<&str>, digest: Option<&str>) -> bool {
+    match latest.version.as_str().cmp(current) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match tag {
+            // Legacy/manual imports know only the feed date; check the exact release once.
+            None => true,
+            Some(tag) if latest.tag.as_str() < tag => false,
+            Some(tag) => latest.tag != tag || digest != Some(latest.digest.as_str()),
+        },
+    }
+}
+
+async fn run(
+    current: &str,
+    tag: Option<&str>,
+    digest: Option<&str>,
+    install: bool,
+    path: &Path,
+    tx: &Sender<String>,
+) -> Outcome {
     let client = client()?;
     // Only GitHub can supply the expected digest. Never trust proxy metadata.
     let bytes = client
@@ -164,12 +188,12 @@ async fn run(current: &str, install: bool, path: &Path, tx: &Sender<String>) -> 
         .as_ref()
         .and_then(release)
         .ok_or("缺少发布信息或校验值")?;
-    if latest.version.as_str() <= current {
+    if !newer(&latest, current, tag, digest) {
         let _ = tx.send("已是最新".into());
         return Ok(None);
     }
     if !install {
-        let _ = tx.send(format!("新版 {}", latest.version));
+        let _ = tx.send(format!("新版 {}", latest.tag.trim_start_matches("gtfs-")));
         return Ok(None);
     }
     install_release(&client, &latest, path, tx, "")
@@ -219,10 +243,12 @@ async fn install_release(
     drop(file);
     #[cfg(not(windows))]
     let _ = std::fs::remove_file(zip);
-    let table = table?;
+    let mut table = table?;
     if table.version != latest.version {
         return Err("版本不匹配");
     }
+    table.release_tag = Some(latest.tag.clone());
+    table.asset_digest = Some(latest.digest.clone());
     table.save(path).map_err(|_| "保存失败")?;
     let _ = tx.send("已更新".into());
     Ok(table)
@@ -302,6 +328,32 @@ mod tests {
     }
 
     #[test]
+    fn same_day_release_is_not_skipped_and_old_feed_cannot_replace_new() {
+        let latest = release(&serde_json::json!({"tag_name":"gtfs-20261216-154649",
+            "assets":[{"name":"output_gtfs.zip","size":42,"digest":format!("sha256:{}", "f".repeat(64))}]})).unwrap();
+        assert!(newer(
+            &latest,
+            "20261216",
+            Some("gtfs-20261216-075105"),
+            None
+        ));
+        assert!(newer(&latest, "20261216", None, None));
+        assert!(!newer(
+            &latest,
+            "20261216",
+            Some(&latest.tag),
+            Some(&latest.digest)
+        ));
+        assert!(!newer(&latest, "20261217", None, None));
+        assert!(!newer(
+            &latest,
+            "20261216",
+            Some("gtfs-20261216-160000"),
+            None
+        ));
+    }
+
+    #[test]
     #[ignore = "forces direct failure and verifies the public proxy against GitHub"]
     fn live_gtfs_fallback() {
         let path = std::env::temp_dir().join(format!(
@@ -331,6 +383,7 @@ mod tests {
                 .find(|a| a["name"] == "lines.json")
                 .unwrap();
             let bad = Release {
+                tag: latest.tag.clone(),
                 version: latest.version.clone(),
                 url: latest.url.replace("output_gtfs.zip", "lines.json"),
                 size: lines["size"].as_u64().unwrap(),
@@ -356,7 +409,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let result = runtime.block_on(run("20261124", true, &path, &tx));
+        let result = runtime.block_on(run("20261124", None, None, true, &path, &tx));
         for message in rx.try_iter() {
             eprintln!("{message}");
         }

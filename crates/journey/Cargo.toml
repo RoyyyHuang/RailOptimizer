@@ -10,3 +10,6 @@ railopt-core.workspace = true
 railopt-data.workspace = true
 railopt-provider.workspace = true
 serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

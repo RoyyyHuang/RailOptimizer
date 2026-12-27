@@ -24,7 +24,7 @@
 | --- | --- | --- |
 | `search --demo` | 内置合成样例，无网络 | 可省略日期、起终点，使用演示预设 |
 | `search` | 仅本地 GTFS，票价和余票未知 | 完整行程时间窗须在时刻表覆盖范围内 |
-| `search --live` | 本地规划，再由 12306 只读核验 | 出发日须在北京时间今天至第 14 天内，超出预售期的后续区间仍待核实 |
+| `search --live` | 本地规划，再由 12306 只读核验及限量补查缺失区间 | 出发日须在北京时间今天至第 14 天内，超出预售期的后续区间仍待核实 |
 
 本地和实时模式都需要[安装时刻表](GTFS.md)。可运行 `./RailOptimizer.exe --timetable-info` 查看覆盖范围。程序首次使用时可从同目录快照安装缓存。`search` 不会检查更新或刷新站名。以下为命令格式示例，请将日期换成覆盖范围内的乘车日。
 
@@ -78,7 +78,7 @@ console.log(result.mode, result.routes);
 
 1. 先读 `ok`。为 `false` 时读取 `error.code` 和 `error.message`。参数错误退出码为 2，时刻表加载、服务初始化或搜索错误为 1。查询正常返回退出码 0，找不到匹配方案时 `routes` 为空数组。
 2. 检查 `mode` 和 `simulated`。演示中的 `verified` 只代表模拟报价。仅本地模式不核验库存、席别或预算，未知价格为 `null`，不可当成 0。
-3. 查看 `termination` 和 `timetable`。因上游不可用、超时或预算耗尽而停止时，仍可能返回部分结果。报告中的 `requests` 为 HTTPS 请求数，`groups` 为核验区间组数，`failure` 为未核验说明或失败原因。演示的 `timetable` 为 `null`。
+3. 查看 `termination` 和 `timetable`。因上游不可用、超时或预算耗尽而停止时，仍可能返回部分结果。报告中的 `release_tag`（若已校验发布身份）是完整版本标签，`requests` 为 HTTPS 请求数，`groups` 为核验区间组数，`failure` 为未核验说明或失败原因。演示的 `timetable` 为 `null`。
 4. `total` 为截取前的候选数，`routes` 按已核实优先及所选目标排序。只有实时模式下状态为 `verified` 且各段报价仍有效时，才可描述为查询时有票。不能把空结果或 `unknown` 解释为售罄。
 
 每条方案含 `status`、`duration_minutes`、`transfers`、`segments`、`total_price_fen` 和 `legs`。**所有返回金额均为分，已含同行人数**。每段含车次、站名、电报码、带时区的出发到达时间、席别、库存和核验状态。`observed_at`、`expires_at` 为 Unix 秒或 `null`。`transfer_buffer_minutes` 为扣除最短换乘要求后的剩余分钟数。`possible_seat_change` 标记同车分票可能需要换座。

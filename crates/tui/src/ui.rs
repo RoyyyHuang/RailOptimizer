@@ -463,7 +463,7 @@ fn results(frame: &mut Frame, area: Rect, app: &App) {
             frame,
             area,
             y + 1,
-            Line::styled("当前范围内无符合条件的方案", MUTED),
+            Line::styled("已查范围内未找到符合条件的方案（覆盖可能不全）", MUTED),
         );
         return;
     }

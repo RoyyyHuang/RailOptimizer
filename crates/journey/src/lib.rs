@@ -1,4 +1,5 @@
 //! Shared snapshot-to-itinerary workflow for the terminal and HTTP entry points.
+mod discovery;
 mod timetable;
 mod timetable_journey;
 use chrono::{Days, NaiveDate, Utc};

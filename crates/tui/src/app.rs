@@ -209,7 +209,7 @@ impl App {
     }
 
     pub fn update_line(&self) -> String {
-        let version = self.timetable().map_or("—", |t| t.version.as_str());
+        let version = self.timetable().map_or("—", Timetable::display_version);
         let action = if self.update_job.is_none() {
             "F7 更新  "
         } else {

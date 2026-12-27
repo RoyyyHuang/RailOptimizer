@@ -28,6 +28,11 @@ pub const SEATS: [&str; 9] = [
 #[derive(Deserialize, Serialize)]
 pub struct Timetable {
     pub version: String,
+    /// Exact upstream release identity, retained when installed via a verified download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_digest: Option<String>,
     pub publisher: String,
     pub source: String,
     pub first_day: NaiveDate,
@@ -308,6 +313,8 @@ impl Timetable {
             .unwrap();
         let timetable = Self {
             version: feed.feed_version,
+            release_tag: None,
+            asset_digest: None,
             publisher: feed.feed_publisher_name,
             source: feed.feed_publisher_url,
             first_day,
@@ -320,6 +327,13 @@ impl Timetable {
         };
         timetable.validate()?;
         Ok(timetable)
+    }
+
+    pub fn display_version(&self) -> &str {
+        self.release_tag
+            .as_deref()
+            .and_then(|tag| tag.strip_prefix("gtfs-"))
+            .unwrap_or(&self.version)
     }
 
     pub fn train_count(&self) -> usize {
